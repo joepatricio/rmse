@@ -18,15 +18,26 @@ function set_text(selector, text) {
  * The item owns the ability to update its value by reading from the DOM and
  * then writing to the JSON object representing the savefile.
  */
+
+// Back when Marshal had true, false, and nil which has somewhat been replaced with null.
+const RMBoolean = {
+	True: true,
+	False: false,
+	Nil: 'nil',
+};
+
 class value_item {
 	constructor(owner, field, label) {
 		this.curr_val = owner[field];
 		this.jobj = owner;
 		this.field = field;
 		this.type = typeof owner[field];
-		// In JavaScript, arrays are objects...need an extra pass
-		if (this.type === 'object' && Array.isArray(owner[field])) {
-			this.type = 'array';
+		if (owner[field] === RMBoolean.Nil) {
+			this.type = 'boolean';
+		}
+		// Extra pass to check between object types
+		if (this.type === 'object'&& Array.isArray(owner[field])) {
+				this.type = 'array';
 		}
 		this.labeltext = label;
 	}
@@ -71,10 +82,10 @@ class value_item {
 		if (this.type === 'number') {
 			newval = Number(this.input_elem.value);
 			if (isNaN(newval)) {
+				newval = null;
 				console.warn(
 					`Invalid number input for ${this.labeltext}: "${this.input_elem.value}"`
 				);
-				// Keep the original value if input is invalid
 				return;
 			}
 		} else if (this.type === 'boolean') {
@@ -84,7 +95,10 @@ class value_item {
 				newval = true;
 			} else if (val === 'false' || val === '0') {
 				newval = false;
+			} else if (val === RMBoolean.Nil) {
+				newval = null;
 			} else {
+				newval = null;
 				console.warn(
 					`Invalid boolean input for ${this.labeltext}: "${this.input_elem.value}"`
 				);
@@ -311,7 +325,7 @@ class section {
 			let filter_input = document.createElement('input');
 			filter_input.setAttribute('type', 'search');
 			filter_input.classList.add('section-filter-input');
-			filter_input.placeholder = 'Filter variables…';
+			filter_input.placeholder = 'Filter ' + this.name.toLowerCase() + '…';
 			filter_div.appendChild(filter_input);
 
 			let filter_status = document.createElement('span');
@@ -557,25 +571,23 @@ function load_section(name, json_parent, section_arr, ctx, extras) {
  *
  * This function is almost the same as the above, with two differences:
  *   1. It iterates over an array instead of object entries
- *   2. It ignores entries whose value is null
+ *   2. It ignores entries whose value is null (not anymore in this fork)
  */
-function load_array_section(name, json_parent, section_arr, ctx) {
+function load_array_section(name, json_parent, section_arr, ctx, is_switch = false) {
 	let section_obj = new section(name);
-	if (name === 'Variables') {
+	if (name === 'Variables' || name === 'Switches') {
 		section_obj.filterable = true;
 	}
 
 	if (json_parent.length > 0) {
-		json_parent.forEach((value, idx) => {
-			if (value != null) {
-				// Perform context lookup, if available
-				let name = String(idx);
-				if (ctx[idx]) {
-					name = ctx[idx];
-				}
-				// Create the item in the section
-				section_obj.add_item(new value_item(json_parent, idx, name));
+		ctx.forEach((label, idx) => {
+			if(json_parent[idx] == null) {
+				json_parent[idx] = is_switch ? RMBoolean.Nil : json_parent[idx] = NaN;
 			}
+			if(label == null || label.length === 0) {
+				label = String(idx);
+			}
+			section_obj.add_item(new value_item(json_parent, idx, label));
 		});
 		section_arr.push(section_obj);
 	}
@@ -684,8 +696,9 @@ function build_sections(json, context) {
 	// Variables section
 	if ('variables' in json) {
 		let var_ctx = {};
-		if (context['system']) {
-			let sys_json = JSON.parse(context['system']);
+		let sys_data = context['system'] || context['variables'];
+		if (sys_data) {
+			let sys_json = JSON.parse(sys_data);
 			var_ctx = sys_json.variables;
 		}
 		load_array_section('Variables', get_rm_arr(json['variables'], '_data'), sections, var_ctx);
@@ -694,11 +707,12 @@ function build_sections(json, context) {
 	// Switches section
 	if ('switches' in json) {
 		let switch_ctx = {};
-		if (context['system']) {
-			let sys_json = JSON.parse(context['system']);
+		let sys_data = context['system'] || context['variables'];
+		if (sys_data) {
+			let sys_json = JSON.parse(sys_data);
 			switch_ctx = sys_json.switches;
 		}
-		load_array_section('Switches', get_rm_arr(json['switches'], '_data'), sections, switch_ctx);
+		load_array_section('Switches', get_rm_arr(json['switches'], '_data'), sections, switch_ctx, true);
 	}
 
 	return sections;
@@ -736,7 +750,6 @@ async function open_another_file() {
 	}
 	window.ipc_bridge.open_file(manual_game_dir, handle_file_load);
 }
-
 /**
  * The "palette" is the floating div containing the buttons the user can use to
  * (for example) save changes and otherwise interact with the system.
