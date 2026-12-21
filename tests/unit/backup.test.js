@@ -98,7 +98,7 @@ describe('Backup module', () => {
 
 		test('should return list of backup files', async () => {
 			await backup.create_backup(testFile);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 			await backup.create_backup(testFile);
 
 			const backups = await backup.get_backups(testFile);
@@ -111,20 +111,26 @@ describe('Backup module', () => {
 		});
 
 		test('should return backups sorted by newest first', async () => {
-			// Create first backup
-			await backup.create_backup(testFile);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			const baseTime = Date.now() - 10000;
+			// Create first backup with older explicit mtime
+			const bp1 = await backup.create_backup(testFile);
+			fs.utimesSync(bp1, new Date(baseTime), new Date(baseTime));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 
-			// Create second backup
-			await backup.create_backup(testFile);
+			// Create second backup with newer explicit mtime
+			const bp2 = await backup.create_backup(testFile);
+			fs.utimesSync(bp2, new Date(baseTime + 2000), new Date(baseTime + 2000));
 
 			const backups = await backup.get_backups(testFile);
+
+			expect(backups[0]).toBe(bp2);
+			expect(backups[1]).toBe(bp1);
 
 			// Second backup should be first in list
 			const stats1 = await fsprom.stat(backups[0]);
 			const stats2 = await fsprom.stat(backups[1]);
 
-			expect(stats1.mtime.getTime()).toBeGreaterThanOrEqual(stats2.mtime.getTime());
+			expect(stats1.mtime.getTime()).toBeGreaterThan(stats2.mtime.getTime());
 		});
 
 		test('should only return backups for specific file', async () => {
@@ -146,10 +152,15 @@ describe('Backup module', () => {
 
 	describe('cleanup_backups', () => {
 		test('should keep only 5 most recent backups', async () => {
-			// Create 7 backups
+			const baseTime = Date.now() - 20000;
+			// Create 7 backups with deterministic mtimes
 			for (let i = 0; i < 7; i++) {
-				await backup.create_backup(testFile);
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				const bp = await backup.create_backup(testFile);
+				if (fs.existsSync(bp)) {
+					const t = new Date(baseTime + i * 1000);
+					fs.utimesSync(bp, t, t);
+				}
+				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 
 			const backups = await backup.get_backups(testFile);
@@ -159,7 +170,7 @@ describe('Backup module', () => {
 
 		test('should not delete backups if less than 5 exist', async () => {
 			await backup.create_backup(testFile);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 			await backup.create_backup(testFile);
 
 			const backupsBefore = await backup.get_backups(testFile);
@@ -171,12 +182,17 @@ describe('Backup module', () => {
 		});
 
 		test('should delete oldest backups first', async () => {
-			// Create 6 backups with delays
+			const baseTime = Date.now() - 20000;
+			// Create 6 backups with deterministic mtimes so oldest is unambiguous
 			const backupPaths = [];
 			for (let i = 0; i < 6; i++) {
 				const bp = await backup.create_backup(testFile);
+				if (fs.existsSync(bp)) {
+					const t = new Date(baseTime + i * 1000);
+					fs.utimesSync(bp, t, t);
+				}
 				backupPaths.push(bp);
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				await new Promise((resolve) => setTimeout(resolve, 25));
 			}
 
 			const remainingBackups = await backup.get_backups(testFile);
@@ -196,7 +212,7 @@ describe('Backup module', () => {
 			const backupPath = await backup.create_backup(testFile);
 
 			// Small delay to ensure file system operations complete
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 
 			// Modify the original file
 			await fsprom.writeFile(testFile, 'modified data');
@@ -212,7 +228,7 @@ describe('Backup module', () => {
 			await fsprom.writeFile(testFile, 'original');
 			const backupPath = await backup.create_backup(testFile);
 
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 			await fsprom.writeFile(testFile, 'modified');
 
 			const backupsBefore = await backup.get_backups(testFile);

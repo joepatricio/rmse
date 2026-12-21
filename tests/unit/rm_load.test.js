@@ -40,13 +40,14 @@ describe('rm_load module', () => {
 		});
 
 		test('should walk up directory tree to find root', () => {
+			const expectedMarker = path.join('/path/to/game', 'Game');
 			fs.existsSync.mockImplementation((p) => {
 				// Only return true for the /path/to/game directory when checking for Game marker
-				return p === '/path/to/game/Game';
+				return p === expectedMarker;
 			});
 
 			const result = rm_loader.get_rm_root('/path/to/game/save/file1.rmmzsave');
-			expect(result).toBe('/path/to/game');
+			expect(path.normalize(result)).toBe(path.normalize('/path/to/game'));
 		});
 
 		test('should return null when root not found', () => {

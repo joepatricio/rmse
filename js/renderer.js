@@ -23,23 +23,38 @@ function set_text(selector, text) {
 const RMBoolean = {
 	True: true,
 	False: false,
-	Nil: 'nil',
+	Nil: 'nil'
 };
 
 class value_item {
-	constructor(owner, field, label) {
-		this.curr_val = owner[field];
+	constructor(owner, field, label, options = {}) {
+		const rawVal = owner[field];
+		this.curr_val = rawVal;
 		this.jobj = owner;
 		this.field = field;
-		this.type = typeof owner[field];
-		if (owner[field] === RMBoolean.Nil) {
-			this.type = 'boolean';
-		}
-		// Extra pass to check between object types
-		if (this.type === 'object'&& Array.isArray(owner[field])) {
-				this.type = 'array';
-		}
 		this.labeltext = label;
+		this.was_unset = rawVal === null || rawVal === undefined;
+		this.was_in_bounds = Array.isArray(owner)
+			? Number(field) >= 0 &&
+				Number(field) < owner.length &&
+				Object.prototype.hasOwnProperty.call(owner, field)
+			: Object.prototype.hasOwnProperty.call(owner, field);
+		this.original_length = Array.isArray(owner) ? owner.length : null;
+		this.has_saved_edit = false;
+
+		if (rawVal === null || rawVal === undefined) {
+			this.type = options.type || 'unset';
+			this.nullable = options.nullable ?? true;
+		} else if (Array.isArray(rawVal)) {
+			this.type = 'array';
+			this.nullable = options.nullable ?? false;
+		} else if (options.type === 'variable') {
+			this.type = 'variable';
+			this.nullable = options.nullable ?? false;
+		} else {
+			this.type = options.type || typeof rawVal;
+			this.nullable = options.nullable ?? false;
+		}
 	}
 
 	create_DOM() {
@@ -51,10 +66,24 @@ class value_item {
 		let input = document.createElement('input');
 		input.setAttribute('type', 'text');
 		input.classList.add('value');
-		input.value = this.curr_val;
+
+		if (this.was_unset) {
+			input.value = '';
+			input.placeholder = this.type === 'boolean' ? 'unset (nil)' : 'unset';
+			input.dataset.unset = 'true';
+		} else {
+			input.value = String(this.curr_val);
+		}
+
+		this.initial_display = input.value;
+		this.dirty = false;
 
 		// Save the element for later
 		this.input_elem = input;
+
+		input.addEventListener('input', () => {
+			this.dirty = this.input_elem.value !== this.initial_display;
+		});
 
 		parent.appendChild(label);
 		parent.appendChild(input);
@@ -67,54 +96,108 @@ class value_item {
 		if (!query) {
 			return true;
 		}
-		const haystack = [
-			this.labeltext,
-			String(this.field),
-			String(this.input_elem?.value ?? this.curr_val)
-		]
+		const displayVal = this.input_elem
+			? this.input_elem.value
+			: this.was_unset
+				? ''
+				: String(this.curr_val);
+		const unsetHint =
+			this.was_unset && (!this.input_elem || this.input_elem.value === '') ? 'unset' : '';
+		const haystack = [this.labeltext, String(this.field), displayVal, unsetHint]
 			.join(' ')
 			.toLowerCase();
-		return haystack.includes(query);
+		return haystack.includes(String(query).toLowerCase());
 	}
 
 	update_value() {
-		var newval = '';
+		if (!this.input_elem) {
+			return;
+		}
+		const rawInput = this.input_elem.value;
+		if (!this.dirty && rawInput === this.initial_display && !this.has_saved_edit) {
+			return;
+		}
+
+		const trimmed = rawInput.trim();
+		const lower = trimmed.toLowerCase();
+		const isUnsetToken = lower === 'null' || lower === 'nil' || lower === 'undefined';
+		const isNullableUnset =
+			this.nullable &&
+			(isUnsetToken || (trimmed === '' && (this.type !== 'string' || this.was_unset)));
+
+		if (isNullableUnset) {
+			if (!this.was_in_bounds && Array.isArray(this.jobj)) {
+				delete this.jobj[this.field];
+				const minLen = this.original_length ?? 0;
+				while (
+					this.jobj.length > minLen &&
+					!Object.prototype.hasOwnProperty.call(this.jobj, this.jobj.length - 1)
+				) {
+					this.jobj.length -= 1;
+				}
+				this.has_saved_edit = false;
+			} else {
+				this.jobj[this.field] = null;
+				this.has_saved_edit = rawInput !== this.initial_display;
+			}
+			return;
+		}
+
+		let newval;
 		if (this.type === 'number') {
-			newval = Number(this.input_elem.value);
-			if (isNaN(newval)) {
-				newval = null;
+			if (trimmed === '') {
 				console.warn(
 					`Invalid number input for ${this.labeltext}: "${this.input_elem.value}"`
 				);
 				return;
 			}
-		} else if (this.type === 'boolean') {
-			// Proper boolean parsing (not just Boolean() which is always truthy for non-empty strings)
-			const val = this.input_elem.value.toLowerCase().trim();
-			if (val === 'true' || val === '1') {
+			newval = Number(trimmed);
+			if (!Number.isFinite(newval)) {
+				console.warn(
+					`Invalid number input for ${this.labeltext}: "${this.input_elem.value}"`
+				);
+				return;
+			}
+		} else if (this.type === 'variable' || this.type === 'unset') {
+			if (
+				trimmed !== '' &&
+				!Number.isNaN(Number(trimmed)) &&
+				Number.isFinite(Number(trimmed))
+			) {
+				newval = Number(trimmed);
+			} else if (lower === 'true') {
 				newval = true;
-			} else if (val === 'false' || val === '0') {
+			} else if (lower === 'false') {
 				newval = false;
-			} else if (val === RMBoolean.Nil) {
-				newval = null;
 			} else {
-				newval = null;
+				newval = rawInput;
+			}
+		} else if (this.type === 'boolean') {
+			if (lower === 'true' || lower === '1') {
+				newval = true;
+			} else if (lower === 'false' || lower === '0') {
+				newval = false;
+			} else {
 				console.warn(
 					`Invalid boolean input for ${this.labeltext}: "${this.input_elem.value}"`
 				);
 				return;
 			}
 		} else if (this.type === 'array') {
-			newval = this.input_elem.value.split(',').map((s) => s.trim());
+			newval = rawInput.split(',').map((s) => s.trim());
 		} else {
-			// YOLO string
-			newval = this.input_elem.value;
+			newval = rawInput;
 		}
+
 		this.jobj[this.field] = newval;
+		this.has_saved_edit = rawInput !== this.initial_display;
 	}
 
 	reset_value() {
-		this.input_elem.value = this.curr_val;
+		if (this.input_elem) {
+			this.input_elem.value = this.initial_display;
+		}
+		this.dirty = false;
 	}
 }
 
@@ -574,23 +657,33 @@ function load_section(name, json_parent, section_arr, ctx, extras) {
  *   2. It ignores entries whose value is null (not anymore in this fork)
  */
 function load_array_section(name, json_parent, section_arr, ctx, is_switch = false) {
+	if (!Array.isArray(json_parent)) {
+		return;
+	}
+
+	const hasCtx = Array.isArray(ctx) && ctx.length > 0;
+	const total = hasCtx ? Math.max(json_parent.length, ctx.length) : json_parent.length;
+	if (total === 0) {
+		return;
+	}
+
 	let section_obj = new section(name);
 	if (name === 'Variables' || name === 'Switches') {
 		section_obj.filterable = true;
 	}
 
-	if (json_parent.length > 0) {
-		ctx.forEach((label, idx) => {
-			if(json_parent[idx] == null) {
-				json_parent[idx] = is_switch ? RMBoolean.Nil : json_parent[idx] = NaN;
-			}
-			if(label == null || label.length === 0) {
-				label = String(idx);
-			}
-			section_obj.add_item(new value_item(json_parent, idx, label));
-		});
-		section_arr.push(section_obj);
+	const itemOptions = is_switch
+		? { type: 'boolean', nullable: true }
+		: { type: 'variable', nullable: true };
+
+	for (let idx = 0; idx < total; idx++) {
+		const rawLabel = Array.isArray(ctx) ? ctx[idx] : undefined;
+		const label =
+			rawLabel != null && String(rawLabel).length > 0 ? String(rawLabel) : String(idx);
+		section_obj.add_item(new value_item(json_parent, idx, label, itemOptions));
 	}
+
+	section_arr.push(section_obj);
 }
 
 /**
@@ -627,6 +720,10 @@ function load_extra_items(item_obj, item_ctx) {
  * objects, but instead are stored with a key of "@a" and a value of the array.
  */
 function get_rm_arr(obj, field) {
+	if (!obj || obj[field] == null) {
+		return null;
+	}
+
 	let arr = obj[field];
 
 	if (Array.isArray(arr)) {
@@ -657,8 +754,9 @@ function inventory_section(name, json_obj, context, sections) {
  * This function handles the semantic section building, while the section and
  * item classes handle building the actual UI.
  */
-function build_sections(json, context) {
+function build_sections(json, context = {}) {
 	let sections = [];
+	const safeContext = context || {};
 	if ('party' in json) {
 		// Common section
 		let common = new section('Common');
@@ -676,43 +774,70 @@ function build_sections(json, context) {
 		// Build the character sections for every character in the party
 		let party_actors = get_rm_arr(json['party'], '_actors');
 		// Parse Actors.json and Classes.json if available
-		let actors_data = context['actors'] ? JSON.parse(context['actors']) : null;
-		let classes_data = context['classes'] ? JSON.parse(context['classes']) : null;
-		party_actors.forEach((actor_idx) => {
-			let party_ctx = build_attribute_context(); // Performs the mapping described above
+		let actors_data = safeContext['actors'] ? JSON.parse(safeContext['actors']) : null;
+		let classes_data = safeContext['classes'] ? JSON.parse(safeContext['classes']) : null;
+		if (Array.isArray(party_actors) && json['actors']) {
 			let actor_arr = get_rm_arr(json['actors'], '_data');
-			party.add_item(
-				new character_item(actor_arr[actor_idx], party_ctx, actors_data, classes_data)
-			);
-		});
+			if (Array.isArray(actor_arr)) {
+				party_actors.forEach((actor_idx) => {
+					if (actor_arr[actor_idx]) {
+						let party_ctx = build_attribute_context(); // Performs the mapping described above
+						party.add_item(
+							new character_item(
+								actor_arr[actor_idx],
+								party_ctx,
+								actors_data,
+								classes_data
+							)
+						);
+					}
+				});
+			}
+		}
 		sections.push(party);
 
 		// Inventory
-		inventory_section('Items', json['party']['_items'], context['items'], sections);
-		inventory_section('Weapons', json['party']['_weapons'], context['weapons'], sections);
-		inventory_section('Armor', json['party']['_armors'], context['armors'], sections);
+		inventory_section('Items', json['party']['_items'], safeContext['items'], sections);
+		inventory_section('Weapons', json['party']['_weapons'], safeContext['weapons'], sections);
+		inventory_section('Armor', json['party']['_armors'], safeContext['armors'], sections);
 	}
 
 	// Variables section
 	if ('variables' in json) {
-		let var_ctx = {};
-		let sys_data = context['system'] || context['variables'];
+		let var_ctx = [];
+		let sys_data = safeContext['system'] || safeContext['variables'];
 		if (sys_data) {
-			let sys_json = JSON.parse(sys_data);
-			var_ctx = sys_json.variables;
+			let sys_json = typeof sys_data === 'string' ? JSON.parse(sys_data) : sys_data;
+			if (sys_json && Array.isArray(sys_json.variables)) {
+				var_ctx = sys_json.variables;
+			}
 		}
-		load_array_section('Variables', get_rm_arr(json['variables'], '_data'), sections, var_ctx);
+		load_array_section(
+			'Variables',
+			get_rm_arr(json['variables'], '_data'),
+			sections,
+			var_ctx,
+			false
+		);
 	}
 
 	// Switches section
 	if ('switches' in json) {
-		let switch_ctx = {};
-		let sys_data = context['system'] || context['variables'];
+		let switch_ctx = [];
+		let sys_data = safeContext['system'] || safeContext['variables'];
 		if (sys_data) {
-			let sys_json = JSON.parse(sys_data);
-			switch_ctx = sys_json.switches;
+			let sys_json = typeof sys_data === 'string' ? JSON.parse(sys_data) : sys_data;
+			if (sys_json && Array.isArray(sys_json.switches)) {
+				switch_ctx = sys_json.switches;
+			}
 		}
-		load_array_section('Switches', get_rm_arr(json['switches'], '_data'), sections, switch_ctx, true);
+		load_array_section(
+			'Switches',
+			get_rm_arr(json['switches'], '_data'),
+			sections,
+			switch_ctx,
+			true
+		);
 	}
 
 	return sections;
@@ -1102,19 +1227,40 @@ function game_dir_handler(ev) {
 	});
 }
 
-window.addEventListener('DOMContentLoaded', (event) => {
-	// Enable drag 'n' drop
-	let dropzone = document.getElementById('receive_file');
-	dropzone.addEventListener('drop', drop_handler);
-	dropzone.addEventListener('dragover', drag_handler);
-	dropzone.addEventListener('click', click_handler);
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+	window.addEventListener('DOMContentLoaded', (event) => {
+		// Enable drag 'n' drop
+		let dropzone = document.getElementById('receive_file');
+		if (dropzone) {
+			dropzone.addEventListener('drop', drop_handler);
+			dropzone.addEventListener('dragover', drag_handler);
+			dropzone.addEventListener('click', click_handler);
+		}
 
-	// Enable manual game directory selection
-	let dir_btn = document.getElementById('dir_button');
-	dir_btn.addEventListener('click', game_dir_handler);
+		// Enable manual game directory selection
+		let dir_btn = document.getElementById('dir_button');
+		if (dir_btn) {
+			dir_btn.addEventListener('click', game_dir_handler);
+		}
 
-	// Write the footer
-	const version = window.ipc_bridge.version();
-	let footer = document.getElementById('footer');
-	footer.textContent = 'RPGMaker Save Editor v' + version;
-});
+		// Write the footer
+		let footer = document.getElementById('footer');
+		if (footer && window.ipc_bridge && typeof window.ipc_bridge.version === 'function') {
+			const version = window.ipc_bridge.version();
+			footer.textContent = 'RPGMaker Save Editor v' + version;
+		}
+	});
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+	module.exports = {
+		RMBoolean,
+		value_item,
+		character_item,
+		section,
+		load_section,
+		load_array_section,
+		build_sections,
+		get_rm_arr
+	};
+}
