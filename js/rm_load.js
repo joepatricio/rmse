@@ -3,6 +3,15 @@ const fsprom = fs.promises;
 const path = require('path');
 const backup = require('./backup.js');
 
+const RGSS_EXTENSIONS = new Set(['.rxdata', '.rvdata', '.rvdata2']);
+
+function is_rgss_file(file_path) {
+	if (typeof file_path !== 'string') {
+		return false;
+	}
+	return RGSS_EXTENSIONS.has(path.extname(file_path).toLowerCase());
+}
+
 class null_codec {
 	constructor(rm_root) {
 		this.rm_root = rm_root;
@@ -173,6 +182,16 @@ function get_rm_root(curr_path) {
 		}
 	}
 
+	// Fallback check for RGSS (XP / VX / VX Ace) game roots
+	if (
+		fs.existsSync(path.join(curr_path, 'Game.ini')) ||
+		fs.existsSync(path.join(curr_path, 'Data', 'System.rxdata')) ||
+		fs.existsSync(path.join(curr_path, 'Data', 'System.rvdata')) ||
+		fs.existsSync(path.join(curr_path, 'Data', 'System.rvdata2'))
+	) {
+		return curr_path;
+	}
+
 	let updir = path.dirname(curr_path);
 	if (updir === curr_path) {
 		// End the recursion
@@ -222,7 +241,7 @@ function get_context(file_path, rm_root) {
 		if (!fs.existsSync(datadir)) {
 			console.error('Could not find data dir in ' + datadir);
 			console.error('Giving up attempt to locate data directory.');
-			return {};
+			return context;
 		}
 	}
 
@@ -274,6 +293,16 @@ function load(file_path, manual_game_dir) {
 		console.log('Auto-detected game directory: ' + rm_root);
 	}
 
+	if (is_rgss_file(file_path)) {
+		const buf = fs.readFileSync(file_path);
+		return {
+			savefile: file_path,
+			rm_root,
+			format: 'rgss',
+			raw_bytes: new Uint8Array(buf)
+		};
+	}
+
 	let codec = build_codec(file_path, rm_root);
 	if (codec === null) {
 		throw new Error('Could not determine save file format');
@@ -309,7 +338,36 @@ async function save(file_path, json_str, rm_root) {
 	return file_path;
 }
 
+async function save_binary(file_path, uint8_array, rm_root) {
+	try {
+		const backupPath = await backup.create_backup(file_path);
+		if (backupPath) {
+			console.log(`Backup created at: ${backupPath}`);
+		}
+
+		const buf =
+			uint8_array instanceof ArrayBuffer
+				? Buffer.from(uint8_array)
+				: ArrayBuffer.isView(uint8_array)
+					? Buffer.from(
+							uint8_array.buffer,
+							uint8_array.byteOffset,
+							uint8_array.byteLength
+						)
+					: Buffer.from(uint8_array);
+
+		await fsprom.writeFile(file_path, buf);
+	} catch (err) {
+		console.log('Error saving binary file ' + file_path + ': ' + err);
+		return '';
+	}
+	return file_path;
+}
+
 exports.load = load;
 exports.save = save;
+exports.save_binary = save_binary;
 exports.get_rm_root = get_rm_root;
 exports.backup = backup;
+exports.RGSS_EXTENSIONS = RGSS_EXTENSIONS;
+exports.is_rgss_file = is_rgss_file;

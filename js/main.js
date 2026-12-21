@@ -68,10 +68,66 @@ ipcMain.handle('save_file', async (event, file_path, json_str, rm_root) => {
 	return await rm_loader.save(file_path, json_str, rm_root);
 });
 
+ipcMain.handle('save_binary_file', async (event, file_path, binary_data, rm_root, options = {}) => {
+	const rgssFilters = [
+		{ name: 'RPG Maker VX Ace Save', extensions: ['rvdata2'] },
+		{ name: 'RPG Maker VX Save', extensions: ['rvdata'] },
+		{ name: 'RPG Maker XP Save', extensions: ['rxdata'] }
+	];
+	const defaultExtRaw =
+		options && typeof options.defaultExt === 'string'
+			? options.defaultExt.replace(/^\./, '').toLowerCase()
+			: '';
+	if (defaultExtRaw && ['rxdata', 'rvdata', 'rvdata2'].includes(defaultExtRaw)) {
+		rgssFilters.sort((a, b) =>
+			a.extensions[0] === defaultExtRaw ? -1 : b.extensions[0] === defaultExtRaw ? 1 : 0
+		);
+	}
+
+	if (!file_path || file_path.length === 0) {
+		const defaultName = defaultExtRaw ? `Save01.${defaultExtRaw}` : 'Save01.rvdata2';
+		const defaultPath = rm_root ? path.join(rm_root, defaultName) : defaultName;
+		file_path = dialog.showSaveDialogSync(getWindow(), {
+			title: 'Select a location to save the RGSS file',
+			defaultPath,
+			filters: rgssFilters
+		});
+	}
+	if (!file_path) {
+		return '';
+	}
+	if (path.extname(file_path).toLowerCase() === '.json') {
+		console.error('Refusing to write raw RGSS binary data to a .json file:', file_path);
+		return '';
+	}
+	return await rm_loader.save_binary(file_path, binary_data, rm_root);
+});
+
+ipcMain.handle('read_wasm_bytes', async () => {
+	const wasmPath = path.join(
+		__dirname,
+		'..',
+		'node_modules',
+		'@ruby',
+		'3.4-wasm-wasi',
+		'dist',
+		'ruby+stdlib.wasm'
+	);
+	const buf = await fsprom.readFile(wasmPath);
+	return new Uint8Array(buf);
+});
+
 ipcMain.handle('open_file', async (event, manual_game_dir) => {
 	const result = dialog.showOpenDialogSync(getWindow(), {
 		title: 'Select a file to open',
-		properties: ['openFile']
+		properties: ['openFile'],
+		filters: [
+			{
+				name: 'RPG Maker Saves',
+				extensions: ['rpgsave', 'rmmzsave', 'rxdata', 'rvdata', 'rvdata2', 'json']
+			},
+			{ name: 'All Files', extensions: ['*'] }
+		]
 	});
 	if (result && result.length > 0) {
 		try {

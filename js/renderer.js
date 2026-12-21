@@ -1,8 +1,78 @@
 // Runs in sandbox
 
-// Global state for manually selected game directory
+// Global state for manually selected game directory and active RGSS session
 let manual_game_dir = '';
 let backup_ui_generation = 0;
+let active_ruby_client = null;
+let current_rgss_session_id = null;
+
+const RGSS_EXTENSION_RE = /\.(rxdata|rvdata|rvdata2)$/i;
+
+function is_rgss_path(file_path) {
+	return typeof file_path === 'string' && RGSS_EXTENSION_RE.test(file_path);
+}
+
+function path_ext(file_path) {
+	if (typeof file_path !== 'string') {
+		return '';
+	}
+	const normalized = file_path.replace(/\\/g, '/');
+	const base = normalized.split('/').pop() || '';
+	const dotIdx = base.lastIndexOf('.');
+	if (dotIdx <= 0) {
+		return '';
+	}
+	return base.slice(dotIdx).toLowerCase();
+}
+
+function set_ruby_client(client) {
+	active_ruby_client = client || null;
+}
+
+function get_ruby_client(options = {}) {
+	if (options && options.rubyClient) {
+		return options.rubyClient;
+	}
+	if (active_ruby_client) {
+		return active_ruby_client;
+	}
+	if (
+		typeof window !== 'undefined' &&
+		window.RubyWorkerClient &&
+		typeof window.RubyWorkerClient.createRubyWorkerClient === 'function'
+	) {
+		active_ruby_client = window.RubyWorkerClient.createRubyWorkerClient();
+		return active_ruby_client;
+	}
+	if (typeof require === 'function') {
+		try {
+			const mod = require('./ruby_worker_client');
+			if (mod && typeof mod.createRubyWorkerClient === 'function') {
+				active_ruby_client = mod.createRubyWorkerClient();
+				return active_ruby_client;
+			}
+		} catch (err) {
+			// Ignore if ruby_worker_client is unavailable without injection
+		}
+	}
+	throw new Error('RubyWorkerClient is not available');
+}
+
+async function dispose_active_rgss_session(options = {}) {
+	if (current_rgss_session_id === null || current_rgss_session_id === undefined) {
+		return;
+	}
+	const prevId = current_rgss_session_id;
+	current_rgss_session_id = null;
+	try {
+		const client = get_ruby_client(options);
+		if (client && typeof client.disposeSession === 'function') {
+			await client.disposeSession(prevId);
+		}
+	} catch (err) {
+		console.warn('Failed to dispose previous RGSS session:', err);
+	}
+}
 
 // Set the text of the given element
 function set_text(selector, text) {
@@ -19,16 +89,33 @@ function set_text(selector, text) {
  * then writing to the JSON object representing the savefile.
  */
 class value_item {
-	constructor(owner, field, label) {
-		this.curr_val = owner[field];
+	constructor(owner, field, label, options = {}) {
+		const rawVal = owner[field];
+		this.curr_val = rawVal;
 		this.jobj = owner;
 		this.field = field;
-		this.type = typeof owner[field];
-		// In JavaScript, arrays are objects...need an extra pass
-		if (this.type === 'object' && Array.isArray(owner[field])) {
-			this.type = 'array';
-		}
 		this.labeltext = label;
+		this.was_unset = rawVal === null || rawVal === undefined;
+		this.was_in_bounds = Array.isArray(owner)
+			? Number(field) < owner.length && Object.prototype.hasOwnProperty.call(owner, field)
+			: Object.prototype.hasOwnProperty.call(owner, field);
+
+		if (this.was_unset) {
+			this.type = options.type || 'unset';
+			this.nullable = options.nullable ?? true;
+		} else if (Array.isArray(rawVal)) {
+			this.type = 'array';
+			this.nullable = options.nullable ?? false;
+		} else if (options.type === 'variable') {
+			this.type = 'variable';
+			this.nullable = options.nullable ?? false;
+		} else {
+			this.type = options.type || typeof rawVal;
+			this.nullable = options.nullable ?? false;
+		}
+
+		this.initial_display = this.was_unset ? '' : String(rawVal);
+		this.dirty = false;
 	}
 
 	create_DOM() {
@@ -40,7 +127,21 @@ class value_item {
 		let input = document.createElement('input');
 		input.setAttribute('type', 'text');
 		input.classList.add('value');
-		input.value = this.curr_val;
+
+		if (this.was_unset) {
+			input.value = '';
+			input.placeholder = this.type === 'boolean' ? 'unset (nil)' : 'unset';
+			input.dataset.unset = 'true';
+		} else {
+			input.value = String(this.curr_val);
+		}
+
+		this.initial_display = input.value;
+		this.dirty = false;
+
+		input.addEventListener('input', () => {
+			this.dirty = this.input_elem.value !== this.initial_display;
+		});
 
 		// Save the element for later
 		this.input_elem = input;
@@ -56,34 +157,83 @@ class value_item {
 		if (!query) {
 			return true;
 		}
-		const haystack = [
-			this.labeltext,
-			String(this.field),
-			String(this.input_elem?.value ?? this.curr_val)
-		]
-			.join(' ')
-			.toLowerCase();
+		const displayVal = this.input_elem
+			? this.input_elem.value
+			: this.was_unset
+				? ''
+				: String(this.curr_val);
+		const haystack = [this.labeltext, String(this.field), displayVal].join(' ').toLowerCase();
 		return haystack.includes(query);
 	}
 
 	update_value() {
-		var newval = '';
+		if (!this.input_elem) {
+			return;
+		}
+		const rawInput = this.input_elem.value;
+		if (!this.dirty && rawInput === this.initial_display) {
+			return;
+		}
+
+		const trimmed = rawInput.trim();
+		const lower = trimmed.toLowerCase();
+
+		if (
+			this.nullable &&
+			(lower === 'null' ||
+				lower === 'nil' ||
+				lower === 'undefined' ||
+				(trimmed === '' && this.type !== 'string'))
+		) {
+			if (!this.was_in_bounds && Array.isArray(this.jobj)) {
+				delete this.jobj[this.field];
+				while (
+					this.jobj.length > 0 &&
+					!Object.prototype.hasOwnProperty.call(this.jobj, this.jobj.length - 1)
+				) {
+					this.jobj.pop();
+				}
+			} else {
+				this.jobj[this.field] = null;
+			}
+			return;
+		}
+
 		if (this.type === 'number') {
-			newval = Number(this.input_elem.value);
-			if (isNaN(newval)) {
+			if (trimmed === '') {
 				console.warn(
 					`Invalid number input for ${this.labeltext}: "${this.input_elem.value}"`
 				);
-				// Keep the original value if input is invalid
 				return;
 			}
+			const newval = Number(trimmed);
+			if (!Number.isFinite(newval)) {
+				console.warn(
+					`Invalid number input for ${this.labeltext}: "${this.input_elem.value}"`
+				);
+				return;
+			}
+			this.jobj[this.field] = newval;
+		} else if (this.type === 'variable') {
+			if (trimmed !== '') {
+				const num = Number(trimmed);
+				if (!Number.isNaN(num) && Number.isFinite(num)) {
+					this.jobj[this.field] = num;
+				} else if (lower === 'true') {
+					this.jobj[this.field] = true;
+				} else if (lower === 'false') {
+					this.jobj[this.field] = false;
+				} else {
+					this.jobj[this.field] = rawInput;
+				}
+			} else {
+				this.jobj[this.field] = rawInput;
+			}
 		} else if (this.type === 'boolean') {
-			// Proper boolean parsing (not just Boolean() which is always truthy for non-empty strings)
-			const val = this.input_elem.value.toLowerCase().trim();
-			if (val === 'true' || val === '1') {
-				newval = true;
-			} else if (val === 'false' || val === '0') {
-				newval = false;
+			if (lower === 'true' || lower === '1') {
+				this.jobj[this.field] = true;
+			} else if (lower === 'false' || lower === '0') {
+				this.jobj[this.field] = false;
 			} else {
 				console.warn(
 					`Invalid boolean input for ${this.labeltext}: "${this.input_elem.value}"`
@@ -91,16 +241,32 @@ class value_item {
 				return;
 			}
 		} else if (this.type === 'array') {
-			newval = this.input_elem.value.split(',').map((s) => s.trim());
+			this.jobj[this.field] = rawInput.split(',').map((s) => s.trim());
+		} else if (this.type === 'unset') {
+			if (trimmed !== '') {
+				const num = Number(trimmed);
+				if (!Number.isNaN(num) && Number.isFinite(num)) {
+					this.jobj[this.field] = num;
+				} else if (lower === 'true') {
+					this.jobj[this.field] = true;
+				} else if (lower === 'false') {
+					this.jobj[this.field] = false;
+				} else {
+					this.jobj[this.field] = rawInput;
+				}
+			} else {
+				this.jobj[this.field] = null;
+			}
 		} else {
-			// YOLO string
-			newval = this.input_elem.value;
+			this.jobj[this.field] = rawInput;
 		}
-		this.jobj[this.field] = newval;
 	}
 
 	reset_value() {
-		this.input_elem.value = this.curr_val;
+		if (this.input_elem) {
+			this.input_elem.value = this.initial_display;
+		}
+		this.dirty = false;
 	}
 }
 
@@ -113,12 +279,12 @@ class value_item {
  */
 class character_item {
 	constructor(actor, context, actors_data, classes_data) {
-		this.actor = actor;
+		this.actor = actor || {};
 		this.ctx = context;
 		this.actors_data = actors_data;
 		this.classes_data = classes_data;
 		// Extract the actual array from _paramPlus (which may be wrapped in RM format)
-		this.paramPlus = get_rm_arr(actor, '_paramPlus');
+		this.paramPlus = get_rm_arr(this.actor, '_paramPlus') || [];
 	}
 
 	create_DOM() {
@@ -127,7 +293,7 @@ class character_item {
 		parent.classList.add('character-content');
 		let header = document.createElement('h3');
 		header.classList.add('character-name');
-		header.textContent = this.actor._name;
+		header.textContent = this.actor._name || '';
 		parent.appendChild(header);
 
 		// Experience field (appears first, before HP/MP/TP)
@@ -144,8 +310,14 @@ class character_item {
 			let exp_input = document.createElement('input');
 			exp_input.setAttribute('type', 'text');
 			exp_input.classList.add('value');
-			// Get XP for the actor's current class
-			exp_input.value = this.actor._exp[this.actor._classId] || 0;
+			// Get XP for the actor's current class (or numeric _exp for RGSS XP/VX)
+			let expVal = 0;
+			if (typeof this.actor._exp === 'number') {
+				expVal = this.actor._exp;
+			} else if (this.actor._exp && typeof this.actor._exp === 'object') {
+				expVal = this.actor._exp[this.actor._classId] ?? 0;
+			}
+			exp_input.value = expVal;
 			exp_div.appendChild(exp_input);
 
 			parent.appendChild(exp_div);
@@ -199,7 +371,7 @@ class character_item {
 			let subinput = document.createElement('input');
 			subinput.setAttribute('type', 'text');
 			subinput.classList.add('value');
-			subinput.value = this.actor[idx];
+			subinput.value = this.actor[idx] ?? 0;
 			subvalue.appendChild(subinput);
 
 			parent.appendChild(subvalue);
@@ -221,7 +393,7 @@ class character_item {
 			let subinput = document.createElement('input');
 			subinput.setAttribute('type', 'text');
 			subinput.classList.add('value');
-			subinput.value = this.paramPlus[idx];
+			subinput.value = this.paramPlus[idx] ?? 0;
 			subvalue.appendChild(subinput);
 
 			parent.appendChild(subvalue);
@@ -235,36 +407,71 @@ class character_item {
 	update_value() {
 		// Update experience
 		if (this.ctx.exp && this.ctx.exp['elem']) {
-			this.actor._exp[this.actor._classId] = Number(this.ctx.exp['elem'].value);
+			const expNum = Number(this.ctx.exp['elem'].value);
+			if (Number.isFinite(expNum)) {
+				if (typeof this.actor._exp === 'number') {
+					this.actor._exp = expNum;
+				} else if (this.actor._exp && typeof this.actor._exp === 'object') {
+					this.actor._exp[this.actor._classId] = expNum;
+				}
+			}
 		}
 
 		// Update current stats (HP, MP, TP)
 		Object.entries(this.ctx.current).forEach((entry) => {
 			let [idx, value] = entry;
-			this.actor[idx] = Number(value['elem'].value);
+			if (!value['elem']) {
+				return;
+			}
+			const num = Number(value['elem'].value);
+			if (!Object.prototype.hasOwnProperty.call(this.actor, idx) && num === 0) {
+				return;
+			}
+			if (Number.isFinite(num)) {
+				this.actor[idx] = num;
+			}
 		});
 
 		// Update static params (Max HP, Attack, etc.)
 		this.ctx.static.forEach((value, idx) => {
-			this.paramPlus[idx] = Number(value['elem'].value);
+			if (!value['elem']) {
+				return;
+			}
+			const num = Number(value['elem'].value);
+			if (idx >= this.paramPlus.length && num === 0) {
+				return;
+			}
+			if (Number.isFinite(num)) {
+				this.paramPlus[idx] = num;
+			}
 		});
 	}
 
 	reset_value() {
 		// Reset experience
 		if (this.ctx.exp && this.ctx.exp['elem']) {
-			this.ctx.exp['elem'].value = this.actor._exp[this.actor._classId] || 0;
+			let expVal = 0;
+			if (typeof this.actor._exp === 'number') {
+				expVal = this.actor._exp;
+			} else if (this.actor._exp && typeof this.actor._exp === 'object') {
+				expVal = this.actor._exp[this.actor._classId] ?? 0;
+			}
+			this.ctx.exp['elem'].value = expVal;
 		}
 
 		// Reset current stats (HP, MP, TP)
 		Object.entries(this.ctx.current).forEach((entry) => {
 			let [idx, value] = entry;
-			value['elem'].value = this.actor[idx];
+			if (value['elem']) {
+				value['elem'].value = this.actor[idx] ?? 0;
+			}
 		});
 
 		// Reset static params (Max HP, Attack, etc.)
 		this.ctx.static.forEach((value, idx) => {
-			value['elem'].value = this.paramPlus[idx];
+			if (value['elem']) {
+				value['elem'].value = this.paramPlus[idx] ?? 0;
+			}
 		});
 	}
 }
@@ -311,7 +518,7 @@ class section {
 			let filter_input = document.createElement('input');
 			filter_input.setAttribute('type', 'search');
 			filter_input.classList.add('section-filter-input');
-			filter_input.placeholder = 'Filter variables…';
+			filter_input.placeholder = 'Filter ' + this.name.toLowerCase() + '…';
 			filter_div.appendChild(filter_input);
 
 			let filter_status = document.createElement('span');
@@ -523,6 +730,9 @@ function build_attribute_context() {
  * them as sections in the section array.
  */
 function load_section(name, json_parent, section_arr, ctx, extras) {
+	if (!json_parent || typeof json_parent !== 'object') {
+		return;
+	}
 	let section_obj = new section(name);
 
 	if (Object.entries(json_parent).length > 0) {
@@ -559,24 +769,30 @@ function load_section(name, json_parent, section_arr, ctx, extras) {
  *   1. It iterates over an array instead of object entries
  *   2. It ignores entries whose value is null
  */
-function load_array_section(name, json_parent, section_arr, ctx) {
+function load_array_section(name, json_parent, section_arr, ctx, is_switch = false) {
+	if (!Array.isArray(json_parent)) {
+		return;
+	}
 	let section_obj = new section(name);
-	if (name === 'Variables') {
+	if (name === 'Variables' || name === 'Switches') {
 		section_obj.filterable = true;
 	}
 
-	if (json_parent.length > 0) {
-		json_parent.forEach((value, idx) => {
-			if (value) {
-				// Perform context lookup, if available
-				let name = String(idx);
-				if (ctx[idx]) {
-					name = ctx[idx];
-				}
-				// Create the item in the section
-				section_obj.add_item(new value_item(json_parent, idx, name));
-			}
-		});
+	const hasCtx = Array.isArray(ctx) && ctx.length > 0;
+	const total = hasCtx ? Math.max(json_parent.length, ctx.length) : json_parent.length;
+
+	if (total > 0) {
+		const itemOptions =
+			is_switch || name === 'Switches'
+				? { type: 'boolean', nullable: true }
+				: { type: 'variable', nullable: true };
+		for (let idx = 0; idx < total; idx++) {
+			const label =
+				hasCtx && ctx[idx] != null && String(ctx[idx]).length > 0
+					? String(ctx[idx])
+					: String(idx);
+			section_obj.add_item(new value_item(json_parent, idx, label, itemOptions));
+		}
 		section_arr.push(section_obj);
 	}
 }
@@ -615,16 +831,21 @@ function load_extra_items(item_obj, item_ctx) {
  * objects, but instead are stored with a key of "@a" and a value of the array.
  */
 function get_rm_arr(obj, field) {
+	if (!obj || typeof obj !== 'object') {
+		return null;
+	}
 	let arr = obj[field];
+
+	if (arr == null) {
+		return null;
+	}
 
 	if (Array.isArray(arr)) {
 		return arr;
 	}
 
-	arr = arr['@a'];
-
-	if (Array.isArray(arr)) {
-		return arr;
+	if (typeof arr === 'object' && Array.isArray(arr['@a'])) {
+		return arr['@a'];
 	}
 
 	return null;
@@ -645,9 +866,14 @@ function inventory_section(name, json_obj, context, sections) {
  * This function handles the semantic section building, while the section and
  * item classes handle building the actual UI.
  */
-function build_sections(json, context) {
+function build_sections(json, context = {}) {
+	context = context || {};
 	let sections = [];
-	if ('party' in json) {
+	if (!json || typeof json !== 'object') {
+		return sections;
+	}
+
+	if ('party' in json && json['party']) {
 		// Common section
 		let common = new section('Common');
 		common.add_item(new value_item(json['party'], '_gold', 'Gold'));
@@ -662,33 +888,70 @@ function build_sections(json, context) {
 		//       at https://dev.azure.com/je-can-code/RPG%20Maker/_git/rmmz?path=/test-bed/js/rmmz_objects.js&version=GC865a2d06c3b3459496ec380577156ea8ddfb511e&line=2402&lineEnd=2403&lineStartColumn=1&lineEndColumn=1&lineStyle=plain&_a=contents
 		let party = new section('Characters');
 		// Build the character sections for every character in the party
-		let party_actors = get_rm_arr(json['party'], '_actors');
+		let party_actors = get_rm_arr(json['party'], '_actors') || [];
 		// Parse Actors.json and Classes.json if available
 		let actors_data = context['actors'] ? JSON.parse(context['actors']) : null;
 		let classes_data = context['classes'] ? JSON.parse(context['classes']) : null;
+		let actor_arr = json['actors'] ? get_rm_arr(json['actors'], '_data') : null;
 		party_actors.forEach((actor_idx) => {
+			let actor_obj =
+				typeof actor_idx === 'object' && actor_idx !== null
+					? actor_idx
+					: actor_arr
+						? actor_arr[actor_idx]
+						: null;
+			if (!actor_obj) {
+				return;
+			}
 			let party_ctx = build_attribute_context(); // Performs the mapping described above
-			let actor_arr = get_rm_arr(json['actors'], '_data');
-			party.add_item(
-				new character_item(actor_arr[actor_idx], party_ctx, actors_data, classes_data)
-			);
+			party.add_item(new character_item(actor_obj, party_ctx, actors_data, classes_data));
 		});
 		sections.push(party);
 
 		// Inventory
-		inventory_section('Items', json['party']['_items'], context['items'], sections);
-		inventory_section('Weapons', json['party']['_weapons'], context['weapons'], sections);
-		inventory_section('Armor', json['party']['_armors'], context['armors'], sections);
+		if (json['party']['_items']) {
+			inventory_section('Items', json['party']['_items'], context['items'], sections);
+		}
+		if (json['party']['_weapons']) {
+			inventory_section('Weapons', json['party']['_weapons'], context['weapons'], sections);
+		}
+		if (json['party']['_armors']) {
+			inventory_section('Armor', json['party']['_armors'], context['armors'], sections);
+		}
+	}
+
+	let sys_json = null;
+	const sys_raw = context['system'] || context['variables'];
+	if (sys_raw) {
+		try {
+			sys_json = typeof sys_raw === 'string' ? JSON.parse(sys_raw) : sys_raw;
+		} catch (err) {
+			console.warn('Failed to parse System.json context:', err);
+		}
+	}
+
+	// Switches section
+	if ('switches' in json && json['switches']) {
+		const sw_ctx = sys_json && Array.isArray(sys_json.switches) ? sys_json.switches : [];
+		load_array_section(
+			'Switches',
+			get_rm_arr(json['switches'], '_data'),
+			sections,
+			sw_ctx,
+			true
+		);
 	}
 
 	// Variables section
-	if ('variables' in json) {
-		let var_ctx = {};
-		if (context['variables']) {
-			let var_json = JSON.parse(context['variables']);
-			var_ctx = var_json.variables;
-		}
-		load_array_section('Variables', get_rm_arr(json['variables'], '_data'), sections, var_ctx);
+	if ('variables' in json && json['variables']) {
+		const var_ctx = sys_json && Array.isArray(sys_json.variables) ? sys_json.variables : [];
+		load_array_section(
+			'Variables',
+			get_rm_arr(json['variables'], '_data'),
+			sections,
+			var_ctx,
+			false
+		);
 	}
 
 	return sections;
@@ -706,7 +969,13 @@ async function app_confirm(message, detail = '') {
 }
 
 function restore_window_focus() {
-	void window.ipc_bridge.focus_window();
+	if (
+		typeof window !== 'undefined' &&
+		window.ipc_bridge &&
+		typeof window.ipc_bridge.focus_window === 'function'
+	) {
+		void window.ipc_bridge.focus_window();
+	}
 }
 
 function reload_current_save(fdata, delayMs = 0) {
@@ -741,6 +1010,9 @@ async function open_another_file() {
  */
 function build_palette(sections, fdata) {
 	let palette = document.getElementById('palette');
+	if (!palette) {
+		return;
+	}
 
 	let reloadbtn = document.createElement('button');
 	reloadbtn.textContent = 'Reload from disk';
@@ -765,14 +1037,14 @@ function build_palette(sections, fdata) {
 	savebtn.textContent = 'Overwrite ' + fdata['filename'];
 	savebtn.classList.add('palette-button');
 	savebtn.onclick = (event) => {
-		handle_save(fdata['savefile'], fdata['object'], fdata['rm_root'], sections, fdata);
+		void handle_save(fdata['savefile'], fdata['object'], fdata['rm_root'], sections, fdata);
 	};
 
 	let saveasbtn = document.createElement('button');
 	saveasbtn.textContent = 'Save as...';
 	saveasbtn.classList.add('palette-button');
 	saveasbtn.onclick = (event) => {
-		handle_save('', fdata['object'], fdata['rm_root'], sections, fdata);
+		void handle_save('', fdata['object'], fdata['rm_root'], sections, fdata);
 	};
 
 	let jdumpbtn = document.createElement('button');
@@ -804,6 +1076,9 @@ function build_palette(sections, fdata) {
 
 async function load_backup_ui(fdata) {
 	const backup_ui = document.getElementById('backup_ui');
+	if (!backup_ui || typeof window === 'undefined' || !window.ipc_bridge?.get_backup_info) {
+		return;
+	}
 	const generation = ++backup_ui_generation;
 
 	// Clear any existing backup UI
@@ -920,28 +1195,82 @@ function dump_json(obj, rm_root) {
 	});
 }
 
-function handle_save(outfile, json, rm_root, sections, fdata) {
-	set_text('statustext', 'Saving ' + outfile);
+async function handle_save(outfile, json, rm_root, sections, fdata, options = {}) {
+	set_text('statustext', 'Saving ' + (outfile || 'file...'));
 	// This will update the json object to contain the new values
-	sections.forEach((section) => {
-		section.update_values();
+	(sections || []).forEach((sec) => {
+		sec.update_values();
 	});
 
-	// Now save the json
-	window.ipc_bridge.save_file(outfile, JSON.stringify(json), rm_root, async (status) => {
-		if (status.length > 0) {
+	const useRgss = outfile ? is_rgss_path(outfile) : Boolean(fdata && fdata.format === 'rgss');
+
+	const resolveBasename = async (filePath) => {
+		if (
+			typeof window !== 'undefined' &&
+			window.ipc_bridge &&
+			typeof window.ipc_bridge.basename === 'function'
+		) {
+			return await window.ipc_bridge.basename(filePath);
+		}
+		return filePath.replace(/\\/g, '/').split('/').pop();
+	};
+
+	if (useRgss) {
+		let encodedBytes;
+		try {
+			set_text('statustext', 'Encoding RGSS save via Ruby.wasm...');
+			const client = get_ruby_client(options);
+			encodedBytes = await client.encodeSave(json);
+		} catch (err) {
+			set_text('statustext', 'Error encoding RGSS save: ' + err.message);
+			console.error('RGSS encode failed:', err);
+			return '';
+		}
+
+		const defaultExt = path_ext((fdata && (fdata.savefile || fdata.filename)) || outfile);
+		let status = '';
+		try {
+			status = await window.ipc_bridge.save_binary_file(outfile, encodedBytes, rm_root, {
+				defaultExt
+			});
+		} catch (err) {
+			set_text('statustext', 'Error saving ' + outfile);
+			console.error('Error saving RGSS file:', err);
+			return '';
+		}
+
+		if (status && status.length > 0) {
 			set_text('statustext', 'Saved ' + status);
-			// Refresh backup UI immediately after save
-			// Update fdata with the saved file path (in case of "Save as...")
 			const saved_fdata = {
-				...fdata,
+				...(fdata || {}),
 				savefile: status,
-				filename: await window.ipc_bridge.basename(status)
+				filename: await resolveBasename(status)
 			};
 			load_backup_ui(saved_fdata);
 		} else {
 			set_text('statustext', 'Error saving ' + outfile);
 		}
+		return status || '';
+	}
+
+	// Now save the json
+	return await new Promise((resolve) => {
+		window.ipc_bridge.save_file(outfile, JSON.stringify(json), rm_root, async (status) => {
+			if (status && status.length > 0) {
+				set_text('statustext', 'Saved ' + status);
+				// Refresh backup UI immediately after save
+				// Update fdata with the saved file path (in case of "Save as...")
+				const saved_fdata = {
+					...(fdata || {}),
+					savefile: status,
+					filename: await resolveBasename(status)
+				};
+				load_backup_ui(saved_fdata);
+			} else {
+				set_text('statustext', 'Error saving ' + outfile);
+			}
+			resolve(status || '');
+		});
 	});
 }
 
@@ -969,11 +1298,15 @@ function clear_editor_dom() {
 	}
 	const content_div = document.getElementById('content');
 	const palette_div = document.getElementById('palette');
-	content_div.innerHTML = '';
-	palette_div.innerHTML = '';
+	if (content_div) {
+		content_div.innerHTML = '';
+	}
+	if (palette_div) {
+		palette_div.innerHTML = '';
+	}
 }
 
-function handle_file_load(filename, context_obj) {
+async function handle_file_load(filename, context_obj, options = {}) {
 	set_text('statustext', 'Handling file load for ' + filename);
 
 	if (!context_obj) {
@@ -988,18 +1321,49 @@ function handle_file_load(filename, context_obj) {
 		return;
 	}
 
+	await dispose_active_rgss_session(options);
+
 	const backup_ui = document.getElementById('backup_ui');
 	if (backup_ui) {
 		backup_ui.innerHTML = '';
 	}
 
 	let fdata = {};
-	let json_txt = context_obj['json_txt'];
 	fdata['filename'] = filename;
 	fdata['savefile'] = context_obj['savefile'];
 	fdata['rm_root'] = context_obj['rm_root'];
-	fdata['json_txt'] = json_txt; // Store original JSON for dumping
-	fdata['object'] = JSON.parse(json_txt);
+
+	const isRgss =
+		context_obj.format === 'rgss' || is_rgss_path(context_obj['savefile'] || filename);
+
+	if (isRgss) {
+		try {
+			set_text('statustext', 'Decoding RGSS save via Ruby.wasm...');
+			const client = get_ruby_client(options);
+			const rawBytes =
+				context_obj.raw_bytes instanceof Uint8Array
+					? context_obj.raw_bytes
+					: new Uint8Array(context_obj.raw_bytes || []);
+			const decoded = await client.decodeSave(rawBytes);
+			fdata['format'] = 'rgss';
+			fdata['rgss_session_id'] = decoded.rgss_session_id;
+			fdata['object'] = decoded;
+			fdata['json_txt'] = JSON.stringify(decoded);
+			if (decoded.rgss_session_id !== undefined && decoded.rgss_session_id !== null) {
+				current_rgss_session_id = decoded.rgss_session_id;
+			}
+		} catch (err) {
+			set_text('statustext', 'Error decoding RGSS save: ' + err.message);
+			console.error('RGSS decode failed for ' + filename + ':', err);
+			restore_window_focus();
+			return;
+		}
+	} else {
+		let json_txt = context_obj['json_txt'];
+		fdata['format'] = context_obj['format'] || 'json';
+		fdata['json_txt'] = json_txt; // Store original JSON for dumping
+		fdata['object'] = JSON.parse(json_txt);
+	}
 
 	let sections = build_sections(fdata['object'], context_obj);
 
@@ -1008,13 +1372,19 @@ function handle_file_load(filename, context_obj) {
 	++backup_ui_generation;
 
 	const content_div = document.getElementById('content');
-	sections.forEach((section) => {
-		content_div.appendChild(section.create_DOM());
-	});
+	if (content_div) {
+		sections.forEach((sec) => {
+			content_div.appendChild(sec.create_DOM());
+		});
+	}
 
 	build_palette(sections, fdata);
 	hide_dropzone();
+	if (isRgss) {
+		set_text('statustext', 'Loaded ' + filename);
+	}
 	restore_window_focus();
+	return fdata;
 }
 
 /*
@@ -1039,7 +1409,9 @@ function handle_file_load(filename, context_obj) {
 
 function hide_dropzone() {
 	const dz = document.getElementById('receive_file');
-	dz.classList.add('dropzone-hidden');
+	if (dz) {
+		dz.classList.add('dropzone-hidden');
+	}
 	const manual_controls = document.getElementById('manual_dir_controls');
 	if (manual_controls) {
 		manual_controls.style.display = 'none';
@@ -1079,19 +1451,44 @@ function game_dir_handler(ev) {
 	});
 }
 
-window.addEventListener('DOMContentLoaded', (event) => {
-	// Enable drag 'n' drop
-	let dropzone = document.getElementById('receive_file');
-	dropzone.addEventListener('drop', drop_handler);
-	dropzone.addEventListener('dragover', drag_handler);
-	dropzone.addEventListener('click', click_handler);
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+	window.addEventListener('DOMContentLoaded', (event) => {
+		// Enable drag 'n' drop
+		let dropzone = document.getElementById('receive_file');
+		if (dropzone) {
+			dropzone.addEventListener('drop', drop_handler);
+			dropzone.addEventListener('dragover', drag_handler);
+			dropzone.addEventListener('click', click_handler);
+		}
 
-	// Enable manual game directory selection
-	let dir_btn = document.getElementById('dir_button');
-	dir_btn.addEventListener('click', game_dir_handler);
+		// Enable manual game directory selection
+		let dir_btn = document.getElementById('dir_button');
+		if (dir_btn) {
+			dir_btn.addEventListener('click', game_dir_handler);
+		}
 
-	// Write the footer
-	const version = window.ipc_bridge.version();
-	let footer = document.getElementById('footer');
-	footer.textContent = 'RPGMaker Save Editor v' + version;
-});
+		// Write the footer
+		if (window.ipc_bridge && typeof window.ipc_bridge.version === 'function') {
+			const version = window.ipc_bridge.version();
+			let footer = document.getElementById('footer');
+			if (footer) {
+				footer.textContent = 'RPGMaker Save Editor v' + version;
+			}
+		}
+	});
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+	module.exports = {
+		build_sections,
+		character_item,
+		get_rm_arr,
+		load_array_section,
+		section,
+		value_item,
+		handle_file_load,
+		handle_save,
+		is_rgss_path,
+		set_ruby_client
+	};
+}

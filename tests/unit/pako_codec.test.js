@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const pako = require('pako');
 
@@ -8,7 +9,7 @@ const rm_loader = require('../../js/rm_load.js');
 
 describe('pako_codec format detection', () => {
 	const fixtures_dir = path.join(__dirname, '../fixtures');
-	const test_game_dir = '/tmp/rmse_pako_test';
+	const test_game_dir = path.join(os.tmpdir(), 'rmse_pako_test');
 	const save_dir = path.join(test_game_dir, 'save');
 	const data_dir = path.join(test_game_dir, 'data');
 	const libs_dir = path.join(test_game_dir, 'js', 'libs');

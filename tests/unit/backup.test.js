@@ -98,7 +98,7 @@ describe('Backup module', () => {
 
 		test('should return list of backup files', async () => {
 			await backup.create_backup(testFile);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 			await backup.create_backup(testFile);
 
 			const backups = await backup.get_backups(testFile);
@@ -112,19 +112,25 @@ describe('Backup module', () => {
 
 		test('should return backups sorted by newest first', async () => {
 			// Create first backup
-			await backup.create_backup(testFile);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			const first = await backup.create_backup(testFile);
+			await new Promise((resolve) => setTimeout(resolve, 25));
 
 			// Create second backup
-			await backup.create_backup(testFile);
+			const second = await backup.create_backup(testFile);
+
+			// Ensure deterministic distinct mtimes across filesystems/OSes
+			const baseMs = Date.now() - 5000;
+			fs.utimesSync(first, new Date(baseMs), new Date(baseMs));
+			fs.utimesSync(second, new Date(baseMs + 2000), new Date(baseMs + 2000));
 
 			const backups = await backup.get_backups(testFile);
 
 			// Second backup should be first in list
+			expect(backups[0]).toBe(second);
 			const stats1 = await fsprom.stat(backups[0]);
 			const stats2 = await fsprom.stat(backups[1]);
 
-			expect(stats1.mtime.getTime()).toBeGreaterThanOrEqual(stats2.mtime.getTime());
+			expect(stats1.mtime.getTime()).toBeGreaterThan(stats2.mtime.getTime());
 		});
 
 		test('should only return backups for specific file', async () => {
@@ -146,10 +152,12 @@ describe('Backup module', () => {
 
 	describe('cleanup_backups', () => {
 		test('should keep only 5 most recent backups', async () => {
-			// Create 7 backups
+			// Create 7 backups with deterministic mtimes
+			const baseMs = Date.now() - 20000;
 			for (let i = 0; i < 7; i++) {
-				await backup.create_backup(testFile);
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				const bp = await backup.create_backup(testFile);
+				fs.utimesSync(bp, new Date(baseMs + i * 1000), new Date(baseMs + i * 1000));
+				await new Promise((resolve) => setTimeout(resolve, 5));
 			}
 
 			const backups = await backup.get_backups(testFile);
@@ -159,7 +167,7 @@ describe('Backup module', () => {
 
 		test('should not delete backups if less than 5 exist', async () => {
 			await backup.create_backup(testFile);
-			await new Promise((resolve) => setTimeout(resolve, 10));
+			await new Promise((resolve) => setTimeout(resolve, 25));
 			await backup.create_backup(testFile);
 
 			const backupsBefore = await backup.get_backups(testFile);
@@ -171,12 +179,16 @@ describe('Backup module', () => {
 		});
 
 		test('should delete oldest backups first', async () => {
-			// Create 6 backups with delays
+			// Create 6 backups with strictly increasing mtimes so cleanup ordering is deterministic
 			const backupPaths = [];
+			const baseMs = Date.now() - 20000;
 			for (let i = 0; i < 6; i++) {
 				const bp = await backup.create_backup(testFile);
+				if (i < 5) {
+					fs.utimesSync(bp, new Date(baseMs + i * 1000), new Date(baseMs + i * 1000));
+				}
 				backupPaths.push(bp);
-				await new Promise((resolve) => setTimeout(resolve, 10));
+				await new Promise((resolve) => setTimeout(resolve, 5));
 			}
 
 			const remainingBackups = await backup.get_backups(testFile);

@@ -37,6 +37,12 @@ contextBridge.exposeInMainWorld('ipc_bridge', {
 			callback(result);
 		});
 	},
+	save_binary_file: (file_path, binary_data, rm_root, options = {}) => {
+		return ipcRenderer.invoke('save_binary_file', file_path, binary_data, rm_root, options);
+	},
+	read_wasm_bytes: async () => {
+		return await ipcRenderer.invoke('read_wasm_bytes');
+	},
 	dump_json: (json_str, rm_root, callback) => {
 		ipcRenderer.invoke('dump_json', json_str, rm_root).then((result) => {
 			callback(result);

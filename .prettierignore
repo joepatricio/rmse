@@ -20,3 +20,6 @@ package-lock.json
 
 # Test fixtures (binary/generated files that should not be reformatted)
 tests/fixtures/
+
+# Untracked reference doc
+ruby-wasm.md
