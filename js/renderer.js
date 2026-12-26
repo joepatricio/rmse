@@ -36,8 +36,8 @@ class value_item {
 		this.was_unset = rawVal === null || rawVal === undefined;
 		this.was_in_bounds = Array.isArray(owner)
 			? Number(field) >= 0 &&
-				Number(field) < owner.length &&
-				Object.prototype.hasOwnProperty.call(owner, field)
+			Number(field) < owner.length &&
+			Object.prototype.hasOwnProperty.call(owner, field)
 			: Object.prototype.hasOwnProperty.call(owner, field);
 		this.original_length = Array.isArray(owner) ? owner.length : null;
 		this.has_saved_edit = false;
@@ -177,7 +177,10 @@ class value_item {
 				newval = true;
 			} else if (lower === 'false' || lower === '0') {
 				newval = false;
+			} else if (val === RMBoolean.Nil) {
+				newval = null;
 			} else {
+				newval = null;
 				console.warn(
 					`Invalid boolean input for ${this.labeltext}: "${this.input_elem.value}"`
 				);
@@ -560,8 +563,8 @@ function exp_for_level(level, expParams) {
 	const acc_b = expParams[3];
 	return Math.round(
 		(basis * Math.pow(level - 1, 0.9 + acc_a / 250) * level * (level + 1)) /
-			(6 + Math.pow(level, 2) / 50 / acc_b) +
-			(level - 1) * extra
+		(6 + Math.pow(level, 2) / 50 / acc_b) +
+		(level - 1) * extra
 	);
 }
 
@@ -652,9 +655,7 @@ function load_section(name, json_parent, section_arr, ctx, extras) {
  * from others (like inventory items). This is annoying, but whattaya
  * gonna do?
  *
- * This function is almost the same as the above, with two differences:
- *   1. It iterates over an array instead of object entries
- *   2. It ignores entries whose value is null (not anymore in this fork)
+ * This function is almost the same as the above, but it iterates over an array instead of object entries
  */
 function load_array_section(name, json_parent, section_arr, ctx, is_switch = false) {
 	if (!Array.isArray(json_parent)) {
@@ -812,32 +813,7 @@ function build_sections(json, context = {}) {
 				var_ctx = sys_json.variables;
 			}
 		}
-		load_array_section(
-			'Variables',
-			get_rm_arr(json['variables'], '_data'),
-			sections,
-			var_ctx,
-			false
-		);
-	}
-
-	// Switches section
-	if ('switches' in json) {
-		let switch_ctx = [];
-		let sys_data = safeContext['system'] || safeContext['variables'];
-		if (sys_data) {
-			let sys_json = typeof sys_data === 'string' ? JSON.parse(sys_data) : sys_data;
-			if (sys_json && Array.isArray(sys_json.switches)) {
-				switch_ctx = sys_json.switches;
-			}
-		}
-		load_array_section(
-			'Switches',
-			get_rm_arr(json['switches'], '_data'),
-			sections,
-			switch_ctx,
-			true
-		);
+		load_array_section('Variables', get_rm_arr(json['variables'], '_data'), sections, var_ctx);
 	}
 
 	return sections;
